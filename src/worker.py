@@ -6,6 +6,30 @@ from .config import find_apk, get_unity_for_project, APP_DIR
 ADB = os.path.expanduser("~/.local/bin/adb") if os.path.exists(os.path.expanduser("~/.local/bin/adb")) else "adb"
 
 
+def reap_orphan_unity_workers():
+    """Kill Unity AssetImportWorkers whose parent editor is gone (they otherwise live for hours), with their shader compilers."""
+    victims = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            args = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="ignore").split("\0")
+        except OSError:
+            continue
+        if "-name" not in args or not any(a.startswith("AssetImportWorker") for a in args) or "-parentPid" not in args:
+            continue
+        try: parent = int(args[args.index("-parentPid") + 1])
+        except (ValueError, IndexError): continue
+        if not os.path.exists(f"/proc/{parent}"):
+            victims.append(int(pid))
+    for pid in victims:
+        try:
+            kids = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()
+        except Exception:
+            kids = []
+        for k in kids + [str(pid)]:
+            try: os.kill(int(k), signal.SIGKILL)
+            except (ProcessLookupError, ValueError): pass
+
+
 class BuildWorker:
     def __init__(self, cfg, project, target, log_cb, done_cb, stage_cb, auto_increment=True, log_bulk_cb=None, scripts_only=False, aab=False):
         self.cfg = cfg
@@ -33,6 +57,16 @@ class BuildWorker:
         if self.process:
             try: os.killpg(os.getpgid(self.process.pid), signal.SIGKILL)
             except ProcessLookupError: pass
+
+    def _reap(self):
+        """Wait for the editor to quit, then kill it and any AssetImportWorkers it left behind."""
+        proc = self.process
+        if proc:
+            try: proc.wait(timeout=60)
+            except Exception:
+                try: os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception: pass
+        reap_orphan_unity_workers()
 
     def elapsed_str(self):
         if not self.start_time: return ""
@@ -158,6 +192,7 @@ class BuildWorker:
 
                 # Stop reading once build result is known
                 if build_ok or build_failed:
+                    self._reap()
                     try:
                         el = self.elapsed_str()
                         if build_ok and not self.cancelled:
@@ -216,6 +251,7 @@ class BuildWorker:
             GLib.idle_add(self.log_cb, f"\n  Error: {e}\n")
         finally:
             flush()
+            self._reap()
             self._save_log(full_log)
             self._restore_adb()
 
